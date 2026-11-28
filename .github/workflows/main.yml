@@ -1,6 +1,3 @@
-
-    
-  
 name: Build Infinix X652 TWRP (ENG)
 
 'on':
@@ -31,23 +28,6 @@ jobs:
       BUILD_JOBS: 2
 
     steps:
-      - name: Reclaim unused runner storage
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The Android SDK, .NET, GHC, Swift and Boost are not needed for this build.
-          sudo rm -rf \
-            /usr/local/lib/android/sdk \
-            /usr/share/dotnet \
-            /opt/ghc \
-            /usr/local/share/boost \
-            /usr/share/swift
-          sudo apt-get clean
-          if command -v docker >/dev/null 2>&1; then
-            sudo docker system prune --all --force --volumes || true
-          fi
-          df -h
-
       - name: Prepare build volume
         shell: bash
         run: |
@@ -97,4 +77,122 @@ jobs:
             lzop \
             pngcrush \
             rsync \
+            schedtool \
+            squashfs-tools \
+            xsltproc \
+            zip \
+            zlib1g-dev
+          sudo apt-get clean
 
+      - name: Install JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '8'
+
+      - name: Install Repo launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo \
+            -o "$HOME/.local/bin/repo"
+          chmod 0755 "$HOME/.local/bin/repo"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Install Python 2.7 for the legacy build system
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL https://micro.mamba.pm/api/micromamba/linux-64/latest \
+            | tar -xj bin/micromamba
+          ./bin/micromamba create --yes \
+            --prefix "$RUNNER_TEMP/python27" \
+            --channel conda-forge \
+            python=2.7
+          mkdir -p "$RUNNER_TEMP/python-shim"
+          ln -sf "$RUNNER_TEMP/python27/bin/python" "$RUNNER_TEMP/python-shim/python"
+          echo "$RUNNER_TEMP/python-shim" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/python27/bin/python" --version
+
+      - name: Initialize shallow Omni TWRP manifest
+        working-directory: /mnt/x652-twrp
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo init --depth=1 -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH"
+
+      - name: Sync source at shallow depth
+        working-directory: /mnt/x652-twrp
+        shell: bash
+        run: |
+          set -euo pipefail
+          # --depth=1 from repo init applies to project checkouts unless a
+          # manifest project explicitly overrides clone-depth.
+          repo sync -j"$BUILD_JOBS"
+          repo manifest -r -o manifest.lock.xml
+
+      - name: Checkout X652 device tree
+        working-directory: /mnt/x652-twrp
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p device/infinix
+          git lfs install
+          git clone --depth=1 --single-branch \
+            --branch "$DEVICE_TREE_BRANCH" \
+            "$DEVICE_TREE_URL" device/infinix/X652
+          git -C device/infinix/X652 lfs pull
+          git -C device/infinix/X652 rev-parse HEAD | tee device-tree.commit
+
+          test -f device/infinix/X652/AndroidProducts.mk
+          test -f device/infinix/X652/BoardConfig.mk
+          test -f device/infinix/X652/omni_X652.mk
+          test -s device/infinix/X652/prebuilt/kernel
+          test -s device/infinix/X652/prebuilt/dtbo.img
+          grep -q 'omni_X652-eng' device/infinix/X652/AndroidProducts.mk
+          grep -q 'BOARD_RECOVERYIMAGE_PARTITION_SIZE := 33554432' \
+            device/infinix/X652/BoardConfig.mk
+
+      - name: Build recovery image
+        working-directory: /mnt/x652-twrp
+        shell: bash
+        run: |
+          # Do not enable nounset here: legacy Android envsetup scripts assume unset vars are allowed.
+          set -eo pipefail
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export USE_CCACHE=0
+          source build/envsetup.sh
+          lunch omni_X652-eng
+          mka -j"$BUILD_JOBS" recoveryimage 2>&1 | tee build.log
+
+      - name: Verify recovery image
+        working-directory: /mnt/x652-twrp
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="out/target/product/X652/recovery.img"
+          test -s "$image"
+          size="$(stat -c '%s' "$image")"
+          echo "Recovery image: $image"
+          echo "Image size: $size bytes"
+          if [[ "$size" -gt 33554432 ]]; then
+            echo "ERROR: recovery.img exceeds the 32 MiB partition size from BoardConfig.mk."
+            exit 1
+          fi
+          sha256sum "$image" | tee recovery.img.sha256
+
+      - name: Upload recovery image and build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: X652-TWRP-ENG-${{ github.run_number }}
+          path: |
+            /mnt/x652-twrp/out/target/product/X652/recovery.img
+            /mnt/x652-twrp/recovery.img.sha256
+            /mnt/x652-twrp/manifest.lock.xml
+            /mnt/x652-twrp/device-tree.commit
+            /mnt/x652-twrp/build.log
+          if-no-files-found: warn
+          retention-days: 14
