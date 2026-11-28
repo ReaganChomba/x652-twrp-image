@@ -73,6 +73,7 @@ jobs:
             libsdl1.2-dev \
             libssl-dev \
             libtinfo5 \
+            libncurses5 \
             libxml2 \
             libxml2-utils \
             lzop \
