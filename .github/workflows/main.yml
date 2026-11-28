@@ -1,31 +1,25 @@
-name: Build X652 TWRP Recovery (Omni)
+
+    
+  
+name: Build Infinix X652 TWRP (ENG)
 
 'on':
   workflow_dispatch:
   push:
     branches:
       - master
-      - main
-    paths:
-      - '.github/workflows/main.yml'
-      - '**/*.mk'
-      - '**/*.sh'
-      - 'Android.mk'
-      - 'Android.bp'
-      - 'AndroidProducts.mk'
-      - 'BoardConfig.mk'
-      - 'recovery.fstab'
-      - 'recovery/**'
-      - 'prebuilt/**'
 
 permissions:
   contents: read
 
+concurrency:
+  group: x652-twrp-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    # Use a self-hosted machine with the custom `twrp-builder` label.
-    # Android source + out/ can exceed the 14 GB SSD on standard hosted runners.
-    runs-on: [self-hosted, Linux, X64, twrp-builder]
+    # Ubuntu 22.04 is pinned for compatibility with this Android 9 / TWRP 9.0 tree.
+    runs-on: ubuntu-22.04
     timeout-minutes: 360
 
     env:
@@ -33,39 +27,51 @@ jobs:
       MANIFEST_BRANCH: twrp-9.0
       DEVICE_TREE_URL: https://github.com/ReaganChomba/X652-twrp-tree.git
       DEVICE_TREE_BRANCH: master
-      DEVICE_PATH: device/infinix/X652
+      SOURCE_DIR: /mnt/x652-twrp
       BUILD_JOBS: 2
 
     steps:
-      - name: Check runner capacity
+      - name: Reclaim unused runner storage
         shell: bash
         run: |
           set -euo pipefail
-          . /etc/os-release
-          if [[ "${ID:-}" != "ubuntu" || "${VERSION_ID:-}" != "22.04" ]]; then
-            echo "ERROR: This workflow expects an Ubuntu 22.04 self-hosted runner."
-            exit 1
+          # The Android SDK, .NET, GHC, Swift and Boost are not needed for this build.
+          sudo rm -rf \
+            /usr/local/lib/android/sdk \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/share/boost \
+            /usr/share/swift
+          sudo apt-get clean
+          if command -v docker >/dev/null 2>&1; then
+            sudo docker system prune --all --force --volumes || true
           fi
-          echo "Runner: $(uname -a)"
-          free -h
-          df -h "$GITHUB_WORKSPACE"
+          df -h
 
-          available_kb="$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR == 2 {print $4}')"
-          required_kb="$((100 * 1024 * 1024))"
-          if [[ "$available_kb" -lt "$required_kb" ]]; then
-            echo "ERROR: At least 100 GiB of free disk space is required."
-            exit 1
-          fi
-
-      - name: Install host build dependencies
+      - name: Prepare build volume
         shell: bash
         run: |
           set -euo pipefail
+          sudo mkdir -p "$SOURCE_DIR"
+          sudo chown "$USER":"$USER" "$SOURCE_DIR"
+          mkdir -p "$SOURCE_DIR/tmp"
+          echo "TMPDIR=$SOURCE_DIR/tmp" >> "$GITHUB_ENV"
+          echo "Build volume status:"
+          df -hT / "$SOURCE_DIR"
+          available_gb="$(df -BG --output=avail "$SOURCE_DIR" | tail -n 1 | tr -dc '0-9')"
+          if [[ -z "$available_gb" || "$available_gb" -lt 50 ]]; then
+            echo "ERROR: The build volume has less than 50 GiB available."
+            echo "The shallow checkout still needs the complete source files and build output."
+            exit 1
+          fi
+
+      - name: Install Android 9 build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo dpkg --add-architecture i386
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends software-properties-common
-          sudo add-apt-repository -y universe
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             bc \
             bison \
             build-essential \
@@ -79,132 +85,16 @@ jobs:
             gnupg \
             gperf \
             imagemagick \
-            openjdk-8-jdk \
-            python2.7 \
             lib32ncurses5-dev \
             lib32readline-dev \
             lib32z1-dev \
             liblz4-tool \
             libncurses5-dev \
+            libsdl1.2-dev \
             libssl-dev \
             libxml2 \
             libxml2-utils \
             lzop \
             pngcrush \
             rsync \
-            squashfs-tools \
-            xsltproc \
-            zip \
-            unzip \
-            zlib1g-dev
-          git lfs install
 
-          # Android 9's build scripts expect `python` to mean Python 2.
-          mkdir -p "$HOME/python2-bin"
-          ln -sf /usr/bin/python2.7 "$HOME/python2-bin/python"
-          echo "$HOME/python2-bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/python2-bin:$PATH"
-
-          # Prefer JDK 8 for this Android 9 / Omni build.
-          echo "JAVA_HOME=/usr/lib/jvm/java-8-openjdk-amd64" >> "$GITHUB_ENV"
-          echo "/usr/lib/jvm/java-8-openjdk-amd64/bin" >> "$GITHUB_PATH"
-          export JAVA_HOME=/usr/lib/jvm/java-8-openjdk-amd64
-          export PATH="$JAVA_HOME/bin:$PATH"
-
-          python --version
-          java -version
-
-      - name: Install Google Repo tool
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$HOME/bin"
-          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo \
-            -o "$HOME/bin/repo"
-          chmod 0755 "$HOME/bin/repo"
-          echo "$HOME/bin" >> "$GITHUB_PATH"
-
-      - name: Fetch Omni TWRP source
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf "$GITHUB_WORKSPACE/omni"
-          mkdir -p "$GITHUB_WORKSPACE/omni"
-          cd "$GITHUB_WORKSPACE/omni"
-
-          repo init \
-            --depth=1 \
-            --git-lfs \
-            -u "$MANIFEST_URL" \
-            -b "$MANIFEST_BRANCH"
-
-          repo sync \
-            --current-branch \
-            --no-tags \
-            --no-clone-bundle \
-            -j2
-
-          repo manifest -r -o manifest.lock.xml
-
-      - name: Add X652 device tree at its declared path
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$GITHUB_WORKSPACE/omni"
-          mkdir -p "$(dirname "$DEVICE_PATH")"
-
-          git clone \
-            --depth=1 \
-            --branch "$DEVICE_TREE_BRANCH" \
-            "$DEVICE_TREE_URL" \
-            "$DEVICE_PATH"
-
-          test -f "$DEVICE_PATH/AndroidProducts.mk"
-          test -f "$DEVICE_PATH/BoardConfig.mk"
-          test -f "$DEVICE_PATH/omni_X652.mk"
-          test -s "$DEVICE_PATH/prebuilt/kernel"
-          test -s "$DEVICE_PATH/prebuilt/dtbo.img"
-
-          grep -Fq 'DEVICE_PATH := device/infinix/X652' "$DEVICE_PATH/BoardConfig.mk"
-          grep -Fq 'PRODUCT_NAME := omni_X652' "$DEVICE_PATH/omni_X652.mk"
-          grep -Fq 'omni_X652-eng' "$DEVICE_PATH/AndroidProducts.mk"
-
-      - name: Build eng recovery image
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$GITHUB_WORKSPACE/omni"
-
-          export ALLOW_MISSING_DEPENDENCIES=true
-          export USE_CCACHE=1
-          export CCACHE_DIR="$HOME/.ccache"
-          ccache -M 20G
-
-          source build/envsetup.sh
-          lunch omni_X652-eng
-          mka recoveryimage -j"$BUILD_JOBS"
-
-      - name: Verify recovery image
-        shell: bash
-        run: |
-          set -euo pipefail
-          image="$GITHUB_WORKSPACE/omni/out/target/product/X652/recovery.img"
-          test -s "$image"
-          image_bytes="$(stat -c%s "$image")"
-          echo "Recovery image size: $image_bytes bytes"
-          if [[ "$image_bytes" -gt 33554432 ]]; then
-            echo "ERROR: recovery.img exceeds the 32 MiB recovery partition declared by BoardConfig.mk."
-            exit 1
-          fi
-          ls -lh "$image"
-          file "$image"
-
-      - name: Upload recovery image and manifest lock
-        uses: actions/upload-artifact@v7
-        with:
-          name: X652-TWRP-eng
-          path: |
-            omni/out/target/product/X652/recovery.img
-            omni/manifest.lock.xml
-          if-no-files-found: error
-          retention-days: 14
