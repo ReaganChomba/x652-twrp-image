@@ -1,6 +1,99 @@
+name: Build X652 TWRP Recovery (Omni)
 
-    
-  
+'on':
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+      - main
+    paths:
+      - '.github/workflows/main.yml'
+      - '**/*.mk'
+      - '**/*.sh'
+      - 'Android.mk'
+      - 'Android.bp'
+      - 'AndroidProducts.mk'
+      - 'BoardConfig.mk'
+      - 'recovery.fstab'
+      - 'recovery/**'
+      - 'prebuilt/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Use a self-hosted machine with the custom `twrp-builder` label.
+    # Android source + out/ can exceed the 14 GB SSD on standard hosted runners.
+    runs-on: [self-hosted, Linux, X64, twrp-builder]
+    timeout-minutes: 360
+
+    env:
+      MANIFEST_URL: https://github.com/minimal-manifest-twrp/platform_manifest_twrp_omni.git
+      MANIFEST_BRANCH: twrp-9.0
+      DEVICE_TREE_URL: https://github.com/ReaganChomba/X652-twrp-tree.git
+      DEVICE_TREE_BRANCH: master
+      DEVICE_PATH: device/infinix/X652
+      BUILD_JOBS: 2
+
+    steps:
+      - name: Check runner capacity
+        shell: bash
+        run: |
+          set -euo pipefail
+          . /etc/os-release
+          if [[ "${ID:-}" != "ubuntu" || "${VERSION_ID:-}" != "22.04" ]]; then
+            echo "ERROR: This workflow expects an Ubuntu 22.04 self-hosted runner."
+            exit 1
+          fi
+          echo "Runner: $(uname -a)"
+          free -h
+          df -h "$GITHUB_WORKSPACE"
+
+          available_kb="$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR == 2 {print $4}')"
+          required_kb="$((100 * 1024 * 1024))"
+          if [[ "$available_kb" -lt "$required_kb" ]]; then
+            echo "ERROR: At least 100 GiB of free disk space is required."
+            exit 1
+          fi
+
+      - name: Install host build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends software-properties-common
+          sudo add-apt-repository -y universe
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc \
+            bison \
+            build-essential \
+            ccache \
+            curl \
+            flex \
+            g++-multilib \
+            gcc-multilib \
+            git \
+            git-lfs \
+            gnupg \
+            gperf \
+            imagemagick \
+            openjdk-8-jdk \
+            python2.7 \
+            lib32ncurses5-dev \
+            lib32readline-dev \
+            lib32z1-dev \
+            liblz4-tool \
+            libncurses5-dev \
+            libssl-dev \
+            libxml2 \
+            libxml2-utils \
+            lzop \
+            pngcrush \
+            rsync \
+            squashfs-tools \
+            xsltproc \
             zip \
             unzip \
             zlib1g-dev
@@ -115,4 +208,3 @@
             omni/manifest.lock.xml
           if-no-files-found: error
           retention-days: 14
-
