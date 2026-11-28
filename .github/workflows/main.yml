@@ -132,7 +132,7 @@ jobs:
         run: |
           set -euo pipefail
           # Keep every project checkout shallow; manifest projects may override this depth.
-          repo sync --depth=1 -j"$BUILD_JOBS"
+          repo sync -j"$BUILD_JOBS"
           repo manifest -r -o manifest.lock.xml
 
       - name: Checkout X652 device tree
