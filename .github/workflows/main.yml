@@ -1,9 +1,10 @@
-name: Build Infinix X652 TWRP (ENG)
+name: Build Infinix X652 TWRP ENG
 
 'on':
   workflow_dispatch:
   push:
     branches:
+      - main
       - master
 
 permissions:
@@ -15,48 +16,84 @@ concurrency:
 
 jobs:
   build:
-    # Ubuntu 22.04 is pinned for compatibility with this Android 9 / TWRP 9.0 tree.
-    runs-on: ubuntu-22.04
+    # Set TWRP_RUNNER_LABEL to a runner with at least 50 GiB free.
+    # Default ubuntu-22.04 will intentionally fail the storage preflight.
+    runs-on: ${{ vars.TWRP_RUNNER_LABEL || 'ubuntu-22.04' }}
+
     timeout-minutes: 360
 
     env:
       MANIFEST_URL: https://github.com/minimal-manifest-twrp/platform_manifest_twrp_omni.git
       MANIFEST_BRANCH: twrp-9.0
+
       DEVICE_TREE_URL: https://github.com/ReaganChomba/X652-twrp-tree.git
-      DEVICE_TREE_BRANCH: master
+      DEVICE_TREE_BRANCH: ${{ vars.X652_DEVICE_TREE_BRANCH || 'master' }}
+
       SOURCE_DIR: /mnt/x652-twrp
       BUILD_JOBS: 2
+      REQUIRED_FREE_GB: 50
 
     steps:
-      - name: Prepare build volume
+
+      # --------------------------------------------------
+      # 1. PREPARE BUILD STORAGE
+      # --------------------------------------------------
+
+      - name: Prepare build storage
         shell: bash
         run: |
           set -euo pipefail
+
           sudo mkdir -p "$SOURCE_DIR"
           sudo chown "$USER":"$USER" "$SOURCE_DIR"
+
           mkdir -p "$SOURCE_DIR/tmp"
+
           echo "TMPDIR=$SOURCE_DIR/tmp" >> "$GITHUB_ENV"
-          echo "Build volume status:"
+
+          echo "========== RUNNER =========="
+          uname -a
+          lsb_release -a || true
+
+          echo
+          echo "========== STORAGE =========="
           df -hT / "$SOURCE_DIR"
-          available_gb="$(df -BG --output=avail "$SOURCE_DIR" | tail -n 1 | tr -dc '0-9')"
-          if [[ -z "$available_gb" || "$available_gb" -lt 50 ]]; then
-            echo "ERROR: The build volume has less than 50 GiB available."
-            echo "The shallow checkout still needs the complete source files and build output."
+
+          AVAILABLE_GB=$(
+            df -BG --output=avail "$SOURCE_DIR" |
+            tail -n 1 |
+            tr -dc '0-9'
+          )
+
+          echo "Available storage: ${AVAILABLE_GB} GiB"
+
+          if [[ -z "$AVAILABLE_GB" ]] ||
+             [[ "$AVAILABLE_GB" -lt "$REQUIRED_FREE_GB" ]]; then
+            echo "::error::At least ${REQUIRED_FREE_GB} GiB free storage is required."
             exit 1
           fi
 
-      - name: Install Android 9 build dependencies
+          echo "PASS: Storage requirement satisfied."
+
+      # --------------------------------------------------
+      # 2. INSTALL ANDROID BUILD DEPENDENCIES
+      # --------------------------------------------------
+
+      - name: Install Android 9 dependencies
         shell: bash
         run: |
           set -euo pipefail
+
           sudo dpkg --add-architecture i386
           sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
             bc \
             bison \
             build-essential \
             ccache \
             curl \
+            file \
             flex \
             g++-multilib \
             gcc-multilib \
@@ -70,10 +107,10 @@ jobs:
             lib32z1-dev \
             liblz4-tool \
             libncurses5-dev \
+            libncurses5 \
+            libtinfo5 \
             libsdl1.2-dev \
             libssl-dev \
-            libtinfo5 \
-            libncurses5 \
             libxml2 \
             libxml2-utils \
             lzop \
@@ -84,9 +121,17 @@ jobs:
             xsltproc \
             zip \
             zlib1g-dev
-          # Legacy prebuilt Clang binaries in this Android tree need the ncurses 5 ABI.
+
+          echo "========== LEGACY LIBRARIES =========="
+
           ldconfig -p | grep -F "libtinfo.so.5"
+          ldconfig -p | grep -F "libncurses.so.5"
+
           sudo apt-get clean
+
+      # --------------------------------------------------
+      # 3. JAVA 8
+      # --------------------------------------------------
 
       - name: Install JDK 8
         uses: actions/setup-java@v4
@@ -94,99 +139,343 @@ jobs:
           distribution: temurin
           java-version: '8'
 
-      - name: Install Repo launcher
+      - name: Verify Java
         shell: bash
         run: |
           set -euo pipefail
+
+          java -version
+          javac -version
+
+      # --------------------------------------------------
+      # 4. INSTALL REPO
+      # --------------------------------------------------
+
+      - name: Install Google Repo
+        shell: bash
+        run: |
+          set -euo pipefail
+
           mkdir -p "$HOME/.local/bin"
-          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo \
+
+          curl -fsSL \
+            https://storage.googleapis.com/git-repo-downloads/repo \
             -o "$HOME/.local/bin/repo"
+
           chmod 0755 "$HOME/.local/bin/repo"
+
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Install Python 2.7 for the legacy build system
+          "$HOME/.local/bin/repo" version
+
+      # --------------------------------------------------
+      # 5. INSTALL PYTHON 2.7
+      # --------------------------------------------------
+
+      - name: Install Python 2.7
         shell: bash
         run: |
           set -euo pipefail
+
           cd "$RUNNER_TEMP"
-          curl -fsSL https://micro.mamba.pm/api/micromamba/linux-64/latest \
+
+          curl -fsSL \
+            https://micro.mamba.pm/api/micromamba/linux-64/latest \
             | tar -xj bin/micromamba
+
+          PY27="$RUNNER_TEMP/python27"
+
           ./bin/micromamba create --yes \
-            --prefix "$RUNNER_TEMP/python27" \
+            --prefix "$PY27" \
             --channel conda-forge \
             python=2.7
-          mkdir -p "$RUNNER_TEMP/python-shim"
-          ln -sf "$RUNNER_TEMP/python27/bin/python" "$RUNNER_TEMP/python-shim/python"
-          echo "$RUNNER_TEMP/python-shim" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/python27/bin/python" --version
 
-      - name: Initialize shallow Omni TWRP manifest
+          echo "========== PYTHON LAYOUT =========="
+
+          ls -l "$PY27/bin/python" "$PY27/bin/python2.7" || true
+
+          PYTHON2_REAL="$(readlink -f "$PY27/bin/python")"
+
+          if [[ ! -x "$PYTHON2_REAL" ]]; then
+            echo "::error::Python 2.7 executable is missing."
+            exit 1
+          fi
+
+          # Only create python2.7 if it is absent.
+          # Never overwrite an existing executable with a symlink.
+          if [[ ! -x "$PY27/bin/python2.7" ]]; then
+            if [[ "$PYTHON2_REAL" == "$PY27/bin/python2.7" ]]; then
+              echo "::error::Refusing to create a circular Python symlink."
+              exit 1
+            fi
+
+            rm -f "$PY27/bin/python2.7"
+            ln -s "$PYTHON2_REAL" "$PY27/bin/python2.7"
+          fi
+
+          # Build tools using #!/usr/bin/python bypass PATH.
+          # Point that exact path to the verified Python 2.7 binary.
+          sudo ln -sfn "$PYTHON2_REAL" /usr/bin/python
+
+          # Make Python 2.7 the default python in later workflow steps.
+          echo "$PY27/bin" >> "$GITHUB_PATH"
+          echo "PY27=$PY27" >> "$GITHUB_ENV"
+
+          echo "========== PYTHON VERIFICATION =========="
+
+          "$PY27/bin/python" --version
+          "$PY27/bin/python2.7" --version
+          /usr/bin/python --version
+
+          "$PY27/bin/python" -c '
+          import sys
+          assert sys.version_info[:2] == (2, 7)
+          print("PASS: Python 2.7")
+          '
+
+          python3 --version
+
+          test "$(readlink -f /usr/bin/python)" = "$PYTHON2_REAL"
+
+      # --------------------------------------------------
+      # 6. INITIALIZE OMNI TWRP
+      # --------------------------------------------------
+
+      - name: Initialize Omni TWRP manifest
         working-directory: /mnt/x652-twrp
         shell: bash
         run: |
           set -euo pipefail
-          repo init --depth=1 -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH"
 
-      - name: Sync source at shallow depth
+          repo init \
+            --depth=1 \
+            -u "$MANIFEST_URL" \
+            -b "$MANIFEST_BRANCH"
+
+      # --------------------------------------------------
+      # 7. SHALLOW SOURCE SYNC
+      # --------------------------------------------------
+
+      - name: Sync Omni TWRP source
         working-directory: /mnt/x652-twrp
         shell: bash
         run: |
           set -euo pipefail
-          # Keep every project checkout shallow; manifest projects may override this depth.
-          repo sync -j"$BUILD_JOBS"
+
+          # Shallow depth is configured by repo init.
+          # Do not pass --depth to repo sync.
+
+          repo sync \
+            --no-tags \
+            --no-clone-bundle \
+            -j"$BUILD_JOBS"
+
           repo manifest -r -o manifest.lock.xml
 
-      - name: Checkout X652 device tree
+      # --------------------------------------------------
+      # 8. FETCH X652 DEVICE TREE
+      # --------------------------------------------------
+
+      - name: Clone X652 device tree
         working-directory: /mnt/x652-twrp
         shell: bash
         run: |
           set -euo pipefail
+
           mkdir -p device/infinix
+
           git lfs install
-          git clone --depth=1 --single-branch \
+
+          git clone \
+            --depth=1 \
+            --single-branch \
             --branch "$DEVICE_TREE_BRANCH" \
-            "$DEVICE_TREE_URL" device/infinix/X652
+            "$DEVICE_TREE_URL" \
+            device/infinix/X652
+
           git -C device/infinix/X652 lfs pull
-          git -C device/infinix/X652 rev-parse HEAD | tee device-tree.commit
 
-          test -f device/infinix/X652/AndroidProducts.mk
-          test -f device/infinix/X652/BoardConfig.mk
-          test -f device/infinix/X652/omni_X652.mk
-          test -s device/infinix/X652/prebuilt/kernel
-          test -s device/infinix/X652/prebuilt/dtbo.img
-          grep -q 'omni_X652-eng' device/infinix/X652/AndroidProducts.mk
-          grep -q 'BOARD_RECOVERYIMAGE_PARTITION_SIZE := 33554432' \
-            device/infinix/X652/BoardConfig.mk
+          git -C device/infinix/X652 rev-parse HEAD \
+            | tee device-tree.commit
 
-      - name: Build recovery image
+      # --------------------------------------------------
+      # 9. VERIFY DEVICE TREE
+      # --------------------------------------------------
+
+      - name: Validate X652 device configuration
         working-directory: /mnt/x652-twrp
         shell: bash
         run: |
-          # Do not enable nounset here: legacy Android envsetup scripts assume unset vars are allowed.
+          set -euo pipefail
+
+          D=device/infinix/X652
+          BC="$D/BoardConfig.mk"
+          FSTAB="$D/recovery.fstab"
+
+          test -f "$D/AndroidProducts.mk"
+          test -f "$BC"
+          test -f "$D/omni_X652.mk"
+          test -f "$FSTAB"
+
+          test -s "$D/prebuilt/kernel"
+          test -s "$D/prebuilt/dtbo.img"
+
+          echo "========== DEVICE TREE REVISION =========="
+
+          git -C "$D" log -1 --oneline
+          cat device-tree.commit
+
+          echo
+          echo "========== FILESYSTEM CONFIGURATION =========="
+
+          grep -nE \
+            'BOARD_USERDATAIMAGE_FILE_SYSTEM_TYPE|TARGET_USERIMAGES_USE_F2FS|TARGET_USERIMAGES_USE_EXT4' \
+            "$BC"
+
+          grep -Eq \
+            '^[[:space:]]*BOARD_USERDATAIMAGE_FILE_SYSTEM_TYPE[[:space:]]*:?=[[:space:]]*f2fs([[:space:]]|$)' \
+            "$BC"
+
+          grep -Eq \
+            '^[[:space:]]*TARGET_USERIMAGES_USE_F2FS[[:space:]]*:?=[[:space:]]*true' \
+            "$BC"
+
+          echo
+          echo "========== CRYPTO CONFIGURATION =========="
+
+          grep -nE \
+            'TW_INCLUDE_CRYPTO|TW_CRYPTO_FS_TYPE|TW_CRYPTO_REAL_BLKDEV|TW_CRYPTO_MNT_POINT' \
+            "$BC"
+
+          grep -Fq 'TW_INCLUDE_CRYPTO := true' "$BC"
+          grep -Fq 'TW_CRYPTO_FS_TYPE := "f2fs"' "$BC"
+          grep -Fq \
+            'TW_CRYPTO_REAL_BLKDEV := "/dev/block/platform/bootdevice/by-name/userdata"' \
+            "$BC"
+          grep -Fq 'TW_CRYPTO_MNT_POINT := "/data"' "$BC"
+
+          echo
+          echo "========== RECOVERY FSTAB =========="
+
+          grep -nE '^/data[[:space:]]' "$FSTAB"
+
+          grep -Eq \
+            '^/data[[:space:]]+f2fs[[:space:]]+/dev/block/platform/bootdevice/by-name/userdata[[:space:]]+flags=.*forceencrypt=/dev/block/platform/bootdevice/by-name/metadata' \
+            "$FSTAB"
+
+          echo
+          echo "========== OTHER DEVICE CONFIGURATION =========="
+
+          grep -q 'omni_X652-eng' "$D/AndroidProducts.mk"
+
+          grep -q 'BOARD_RECOVERYIMAGE_PARTITION_SIZE := 33554432' "$BC"
+
+          echo "PASS: X652 F2FS and external FDE configuration verified."
+
+      # --------------------------------------------------
+      # 10. VERIFY ANDROID GCC 4.9
+      # --------------------------------------------------
+
+      - name: Verify Android AArch64 GCC toolchain
+        working-directory: /mnt/x652-twrp
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          GCC="prebuilts/gcc/linux-x86/aarch64/aarch64-linux-android-4.9/bin/aarch64-linux-android-gcc"
+
+          if [[ ! -x "$GCC" ]]; then
+            echo "::error::Android AArch64 GCC 4.9 is missing."
+            exit 1
+          fi
+
+          echo "========== GCC EXECUTABLE =========="
+
+          file "$GCC"
+          head -n 1 "$GCC"
+
+          echo
+          echo "========== PYTHON SHEBANG =========="
+
+          /usr/bin/python --version
+
+          echo
+          echo "========== GCC VERSION =========="
+
+          "$GCC" --version
+
+          echo
+          echo "========== LIBATOMIC =========="
+
+          "$GCC" -print-file-name=libatomic.a
+
+          echo "PASS: Android GCC launcher is executable."
+
+      # --------------------------------------------------
+      # 11. BUILD RECOVERY
+      # --------------------------------------------------
+
+      - name: Build X652 ENG recovery
+        working-directory: /mnt/x652-twrp
+        shell: bash
+        run: |
+          # Avoid nounset: legacy Android build scripts expect unset variables.
           set -eo pipefail
+
+          export PATH="$PY27/bin:$HOME/.local/bin:$PATH"
+
           export ALLOW_MISSING_DEPENDENCIES=true
           export USE_CCACHE=0
+
+          echo "========== BUILD ENVIRONMENT =========="
+
+          python --version
+          /usr/bin/python --version
+          java -version
+
+          echo
+          echo "========== INITIALIZE BUILD =========="
+
           source build/envsetup.sh
+
           lunch omni_X652-eng
+
+          echo
+          echo "========== BUILD RECOVERY IMAGE =========="
+
           mka -j"$BUILD_JOBS" recoveryimage 2>&1 | tee build.log
+
+      # --------------------------------------------------
+      # 12. VERIFY IMAGE
+      # --------------------------------------------------
 
       - name: Verify recovery image
         working-directory: /mnt/x652-twrp
         shell: bash
         run: |
           set -euo pipefail
-          image="out/target/product/X652/recovery.img"
-          test -s "$image"
-          size="$(stat -c '%s' "$image")"
-          echo "Recovery image: $image"
-          echo "Image size: $size bytes"
-          if [[ "$size" -gt 33554432 ]]; then
-            echo "ERROR: recovery.img exceeds the 32 MiB partition size from BoardConfig.mk."
+
+          IMAGE="out/target/product/X652/recovery.img"
+
+          test -s "$IMAGE"
+
+          SIZE="$(stat -c '%s' "$IMAGE")"
+
+          echo "Recovery image: $IMAGE"
+          echo "Image size: $SIZE bytes"
+
+          if [[ "$SIZE" -gt 33554432 ]]; then
+            echo "::error::Recovery image exceeds the 32 MiB partition."
             exit 1
           fi
-          sha256sum "$image" | tee recovery.img.sha256
 
-      - name: Upload recovery image and build diagnostics
+          sha256sum "$IMAGE" | tee recovery.img.sha256
+
+      # --------------------------------------------------
+      # 13. UPLOAD ARTIFACTS
+      # --------------------------------------------------
+
+      - name: Upload recovery and diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
